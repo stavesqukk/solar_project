@@ -8,7 +8,7 @@ data, meta = pvlib.iotools.get_nasa_power(
     latitude=27.67,
     longitude=85.32,
     start="2016-04-01",
-    end="2017-04-30",
+    end="2016-04-02",
     parameters=["ALLSKY_SFC_SW_DWN", "ALLSKY_SFC_SW_DNI",
                 "ALLSKY_SFC_SW_DIFF", "T2M", "WS10M"],
 )
@@ -39,7 +39,7 @@ hourly.to_csv("data/weather_hourly.csv", index_label="time")
 
 # ---- PART 5: two plots ----
 hourly.iloc[0:24]["ghi"].plot(marker="o", title="GHI, first day")
-plt.show()
+# plt.show()
 
 hourly["ghi"].resample("D").mean().plot(title="Daily mean GHI, whole period")
-plt.show()
+# plt.show()
