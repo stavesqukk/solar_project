@@ -63,7 +63,10 @@ class DemandExplorationTests(unittest.TestCase):
 
         self.assertEqual(summary.loc[0, "expected_hours"], 720)
         self.assertEqual(summary.loc[0, "observed_hours"], 48)
-        self.assertAlmostEqual(summary.loc[0, "coverage_pct"], 48 / 720 * 100)
+        coverage_pct = summary.loc[0, "coverage_pct"]
+        if not isinstance(coverage_pct, (int, float)):
+            self.fail(f"Expected numeric coverage, got {type(coverage_pct).__name__}")
+        self.assertAlmostEqual(float(coverage_pct), 48 / 720 * 100)
 
 
 if __name__ == "__main__":
