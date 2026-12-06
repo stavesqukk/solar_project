@@ -8,7 +8,7 @@ data, meta = pvlib.iotools.get_nasa_power(
     latitude=27.67,
     longitude=85.32,
     start="2016-04-01",
-    end="2016-04-02",
+    end="2017-04-30",
     parameters=["ALLSKY_SFC_SW_DWN", "ALLSKY_SFC_SW_DNI",
                 "ALLSKY_SFC_SW_DIFF", "T2M", "WS10M"],
 )
