@@ -56,7 +56,6 @@ def prepare_data():
 
     # Weather imputation (Move to pipeline to avoid leakage)
     weather_cols = ['ghi', 'dni', 'dhi', 'temp_air', 'wind_speed']
-    # df[weather_cols] = df[weather_cols].fillna(df[weather_cols].mean())  <-- Removed
 
     # --- A2 Feature Engineering (Strictly Past) ---
     # 1. Previous day's 18:00–21:00 demand peak (using .shift() to avoid leakage)
@@ -66,9 +65,6 @@ def prepare_data():
 
     # 2. Strictly-past 7-day rolling demand average
     df['rolling_7d_demand'] = df['demand_mw'].shift(1).rolling(window=24*7).mean()
-
-    # 3. Saturday flag (reuse existing 'is_nepal_weekend' column)
-    # The requirement asks for a Saturday flag. 'is_nepal_weekend' is already in the dataset.
 
     # Target and Features
     target = 'demand_mw'
@@ -94,67 +90,43 @@ def prepare_data():
 def train_model():
     X, y, preprocessor = prepare_data()
 
-    tscv = TimeSeriesSplit(n_splits=5)
+    # 1. Pipeline and Param Grid
+    pipeline = Pipeline([
+        ('preprocessor', preprocessor),
+        ('regressor', xgb.XGBRegressor(n_jobs=-1, random_state=42))
+    ])
 
-    models = {
-        'LinearRegression': Pipeline([('preprocessor', preprocessor), ('regressor', LinearRegression())]),
-        'RandomForest': Pipeline([('preprocessor', preprocessor), ('regressor', RandomForestRegressor(n_estimators=100, n_jobs=-1, random_state=42))]),
-        'XGBoost': Pipeline([('preprocessor', preprocessor), ('regressor', xgb.XGBRegressor(random_state=42, n_jobs=-1))])
+    param_grid = {
+        'regressor__n_estimators': [100, 200],
+        'regressor__learning_rate': [0.01, 0.1],
+        'regressor__max_depth': [3, 5, 7]
     }
 
-    # Calculate errors helper
-    def get_errors(y_true, y_pred, index):
-        df_eval = pd.DataFrame({'actual': y_true, 'predicted': y_pred}, index=index)
-        df_eval = df_eval.dropna()
+    # 2. Grid Search
+    tscv = TimeSeriesSplit(n_splits=5)
+    grid_search = GridSearchCV(
+        pipeline,
+        param_grid,
+        cv=tscv,
+        scoring='neg_mean_absolute_error',
+        n_jobs=-1
+    )
 
-        mae = mean_absolute_error(df_eval['actual'], df_eval['predicted'])
-        evening_df = df_eval.between_time('18:00', '21:00')
-        evening_mae = mean_absolute_error(evening_df['actual'], evening_df['predicted'])
-        return mae, evening_mae
+    grid_search.fit(X, y)
 
-    # Fold comparison
-    fold_results = {name: {'AllHours': [], 'Evening': []} for name in list(models.keys()) + ['Baseline']}
+    print(f"Best parameters: {grid_search.best_params_}")
 
-    for train_index, test_index in tscv.split(X):
-        X_train, X_test = X.iloc[train_index], X.iloc[test_index]
-        y_train, y_test = y.iloc[train_index], y.iloc[test_index]
+    # 3. Final Model
+    best_model = grid_search.best_estimator_
 
-        # Baseline (24-hour lag)
-        baseline_preds = y.shift(24).iloc[test_index]
-
-        mae, evening_mae = get_errors(y_test, baseline_preds, y_test.index)
-        fold_results['Baseline']['AllHours'].append(mae)
-        fold_results['Baseline']['Evening'].append(evening_mae)
-
-        for name, model in models.items():
-            model.fit(X_train, y_train)
-            preds = model.predict(X_test)
-            mae, evening_mae = get_errors(y_test, preds, y_test.index)
-            fold_results[name]['AllHours'].append(mae)
-            fold_results[name]['Evening'].append(evening_mae)
-
-    # Calculate averages
-    final_results = []
-    for name, metrics in fold_results.items():
-        final_results.append({
-            'Model': name,
-            'AllHoursMAE': np.mean(metrics['AllHours']),
-            'EveningMAE': np.mean(metrics['Evening'])
-        })
-
-    results_df = pd.DataFrame(final_results)
-    results_df.to_csv("results/forecast_results.csv", index=False)
-    print(results_df)
-
-    # Save best model
-    best_model_name = results_df.loc[results_df['EveningMAE'].idxmin()]['Model']
-    print(f"Best model for evening: {best_model_name}")
-
-    # Re-train chosen/best model on full dataset
-    best_model = models.get(best_model_name, models['XGBoost'])
-    best_model.fit(X, y)
+    # 4. Save best model
     joblib.dump(best_model, MODEL_PATH)
     print(f"Model saved to {MODEL_PATH}")
+
+    # 5. Save results
+    results_df = pd.DataFrame(grid_search.cv_results_)
+    results_df.to_csv("results/forecast_results.csv", index=False)
+    print("Optimization results saved to results/forecast_results.csv")
 
 def get_visualization_data():
     X, y, preprocessor = prepare_data()
@@ -173,13 +145,55 @@ def get_visualization_data():
 
     return results
 
+def run_robust_validation():
+    X, y, preprocessor = prepare_data()
+
+    # Reserve last 20% for out-of-sample testing (Chronological)
+    split_index = int(len(X) * 0.8)
+
+    X_train, X_test = X.iloc[:split_index], X.iloc[split_index:]
+    y_train, y_test = y.iloc[:split_index], y.iloc[split_index:]
+
+    print(f"Training on first 80% ({len(X_train)} hours).")
+    print(f"Testing on last 20% ({len(X_test)} hours).")
+
+    # Re-train model on Train set only for true out-of-sample validation
+    model = Pipeline([
+        ('preprocessor', preprocessor),
+        ('regressor', xgb.XGBRegressor(n_jobs=-1, random_state=42))
+    ])
+    model.fit(X_train, y_train)
+
+    # Predict
+    train_preds = model.predict(X_train)
+    test_preds = model.predict(X_test)
+
+    # Calculate metrics
+    train_mae = mean_absolute_error(y_train, train_preds)
+    test_mae = mean_absolute_error(y_test, test_preds)
+
+    print("\nRobust Validation Metrics (80/20 Chronological Split):")
+    print(f"Training MAE: {train_mae:.2f}")
+    print(f"Testing MAE: {test_mae:.2f}")
+
+    # Save validation report
+    val_results = pd.DataFrame({'Actual': y_test, 'Predicted': test_preds}, index=X_test.index)
+    val_results.to_csv("results/robust_validation_results.csv")
+
+    # Save train results
+    train_results = pd.DataFrame({'Actual': y_train, 'Predicted': train_preds}, index=X_train.index)
+    train_results.to_csv("results/robust_training_results.csv")
+
+    print("Results saved to results/robust_validation_results.csv and results/robust_training_results.csv")
+
 if __name__ == "__main__":
-    import sys
     if len(sys.argv) > 1 and sys.argv[1] == '--train':
         train_model()
     elif len(sys.argv) > 1 and sys.argv[1] == '--viz':
         results = get_visualization_data()
         results.to_csv("report/prediction_vs_actual.csv")
         print("Saved visualization data to report/prediction_vs_actual.csv")
+    elif len(sys.argv) > 1 and sys.argv[1] == '--validate':
+        run_robust_validation()
     else:
-        predict()
+        print("Usage: python energy/forecast_manager.py [--train | --viz | --validate]")
