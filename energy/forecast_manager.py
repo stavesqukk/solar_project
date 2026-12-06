@@ -156,14 +156,30 @@ def train_model():
     joblib.dump(best_model, MODEL_PATH)
     print(f"Model saved to {MODEL_PATH}")
 
-def predict():
-    # Implementation of predict needs to be updated to match the feature engineering in prepare_data
-    # This is a stub for functionality.
-    print("Prediction logic needs update to match feature engineering.")
+def get_visualization_data():
+    X, y, preprocessor = prepare_data()
+    model = joblib.load(MODEL_PATH)
+
+    # Get last 168 hours (one week) to visualize recent performance
+    X_sample = X.iloc[-168:]
+    y_sample = y.iloc[-168:]
+
+    predictions = model.predict(X_sample)
+
+    results = pd.DataFrame({
+        'Actual': y_sample,
+        'Predicted': predictions
+    }, index=X_sample.index)
+
+    return results
 
 if __name__ == "__main__":
     import sys
     if len(sys.argv) > 1 and sys.argv[1] == '--train':
         train_model()
+    elif len(sys.argv) > 1 and sys.argv[1] == '--viz':
+        results = get_visualization_data()
+        results.to_csv("report/prediction_vs_actual.csv")
+        print("Saved visualization data to report/prediction_vs_actual.csv")
     else:
         predict()
