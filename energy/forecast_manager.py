@@ -22,7 +22,7 @@ from load_demand import MONTH_STARTS_2073
 # Configuration
 DEMAND_DATA = Path("data/demand_hourly_features.csv")
 WEATHER_DATA = Path("data/weather_hourly.csv")
-MODEL_PATH = Path("energy/demand_model.joblib")
+MODEL_PATH = Path("models/demand_model.joblib")
 ASSUMPTIONS_PATH = Path("config/assumptions.yaml")
 
 def get_bs_month(date):
@@ -101,18 +101,19 @@ def prepare_data():
 
     return features, df[target], preprocessor
 
-def train_model():
-    X, y, preprocessor = prepare_data()
-
-    # 1. Pipeline with Ensemble (XGBoost + Random Forest)
-    ensemble = VotingRegressor([
+def get_ensemble_model():
+    return VotingRegressor([
         ('xgb', xgb.XGBRegressor(n_jobs=-1, random_state=42)),
         ('rf', RandomForestRegressor(n_jobs=-1, random_state=42))
     ], weights=[0.5, 0.5])
 
+def train_model():
+    X, y, preprocessor = prepare_data()
+
+    # 1. Pipeline with Ensemble
     pipeline = Pipeline([
         ('preprocessor', preprocessor),
-        ('regressor', ensemble)
+        ('regressor', get_ensemble_model())
     ])
 
     # 2. Fit with GridSearchCV to optimize hyperparameters
@@ -146,37 +147,26 @@ def get_visualization_data():
     return results
 
 def run_robust_validation():
-    X, y, preprocessor = prepare_data()
+    # Load the best model previously saved by train_model
+    if not MODEL_PATH.exists():
+        print(f"Error: Model file not found at {MODEL_PATH}. Run with --train first.")
+        return
+
+    X, y, _ = prepare_data()
+    model = joblib.load(MODEL_PATH)
 
     # Reserve last 20% for testing (Train=80%, Test=20%)
     split_index = int(len(X) * 0.8)
+    X_test = X.iloc[split_index:]
+    y_test = y.iloc[split_index:]
 
-    X_train, X_test = X.iloc[:split_index], X.iloc[split_index:]
-    y_train, y_test = y.iloc[:split_index], y.iloc[split_index:]
-
-    print(f"Training on first 80% ({len(X_train)} hours).")
-    print(f"Testing on last 20% ({len(X_test)} hours).")
-
-    # Re-train model on Train set only
-    ensemble = VotingRegressor([
-        ('xgb', xgb.XGBRegressor(n_jobs=-1, random_state=42)),
-        ('rf', RandomForestRegressor(n_jobs=-1, random_state=42))
-    ], weights=[0.5, 0.5])
-
-    model = Pipeline([
-        ('preprocessor', preprocessor),
-        ('regressor', ensemble)
-    ])
-    model.fit(X_train, y_train)
+    print(f"Testing on last 20% ({len(X_test)} hours) using tuned model.")
 
     # Predict
-    train_preds = model.predict(X_train)
     test_preds = model.predict(X_test)
 
     # Calculate metrics
-    train_mae = mean_absolute_error(y_train, train_preds)
     test_mae = mean_absolute_error(y_test, test_preds)
-    print(f"Training MAE: {train_mae:.2f}")
     print(f"Testing MAE: {test_mae:.2f}")
 
     # Save results
