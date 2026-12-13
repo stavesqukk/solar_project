@@ -13,7 +13,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
 from sklearn.preprocessing import OneHotEncoder
 from sklearn.linear_model import LinearRegression
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import RandomForestRegressor, VotingRegressor
 from sklearn.model_selection import TimeSeriesSplit, GridSearchCV
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 import numpy as np
@@ -66,11 +66,25 @@ def prepare_data():
     # 2. Strictly-past 7-day rolling demand average
     df['rolling_7d_demand'] = df['demand_mw'].shift(1).rolling(window=24*7).mean()
 
+    # Refined Lags
+    df['demand_lag_24h'] = df['demand_mw'].shift(24)
+    df['demand_lag_168h'] = df['demand_mw'].shift(168)
+
+    # 3. Cyclical time features
+    df['hour_sin'] = np.sin(2 * np.pi * df.index.hour / 24)
+    df['hour_cos'] = np.cos(2 * np.pi * df.index.hour / 24)
+    df['month_sin'] = np.sin(2 * np.pi * df.index.month / 12)
+    df['month_cos'] = np.cos(2 * np.pi * df.index.month / 12)
+
+    # 4. Peak hour indicator
+    df['is_peak_hour'] = df.index.hour.isin([8, 17, 18, 19, 20, 21]).astype(int)
+
     # Target and Features
     target = 'demand_mw'
     # Drop rows created by shifting/rolling that have NaN
-    df = df.dropna(subset=['prev_day_evening_peak', 'rolling_7d_demand', target])
+    df = df.dropna(subset=['prev_day_evening_peak', 'rolling_7d_demand', 'demand_lag_24h', 'demand_lag_168h', target])
 
+    # Ensure cyclical features are included
     features = df.drop(columns=[target, 'readings_in_hour', 'month', 'time'], errors='ignore')
 
     # Categorical and numerical columns
@@ -90,43 +104,29 @@ def prepare_data():
 def train_model():
     X, y, preprocessor = prepare_data()
 
-    # 1. Pipeline and Param Grid
+    # 1. Pipeline with Ensemble (XGBoost + Random Forest)
+    ensemble = VotingRegressor([
+        ('xgb', xgb.XGBRegressor(n_jobs=-1, random_state=42)),
+        ('rf', RandomForestRegressor(n_jobs=-1, random_state=42))
+    ], weights=[0.5, 0.5])
+
     pipeline = Pipeline([
         ('preprocessor', preprocessor),
-        ('regressor', xgb.XGBRegressor(n_jobs=-1, random_state=42))
+        ('regressor', ensemble)
     ])
 
+    # 2. Fit with GridSearchCV to optimize hyperparameters
     param_grid = {
-        'regressor__n_estimators': [100, 200],
-        'regressor__learning_rate': [0.01, 0.1],
-        'regressor__max_depth': [3, 5, 7]
+        'regressor__xgb__n_estimators': [100, 200],
+        'regressor__rf__n_estimators': [100, 200]
     }
-
-    # 2. Grid Search
-    tscv = TimeSeriesSplit(n_splits=5)
-    grid_search = GridSearchCV(
-        pipeline,
-        param_grid,
-        cv=tscv,
-        scoring='neg_mean_absolute_error',
-        n_jobs=-1
-    )
-
+    grid_search = GridSearchCV(pipeline, param_grid, cv=3, n_jobs=-1)
     grid_search.fit(X, y)
-
     print(f"Best parameters: {grid_search.best_params_}")
 
-    # 3. Final Model
-    best_model = grid_search.best_estimator_
-
-    # 4. Save best model
-    joblib.dump(best_model, MODEL_PATH)
+    # 3. Save best model
+    joblib.dump(grid_search.best_estimator_, MODEL_PATH)
     print(f"Model saved to {MODEL_PATH}")
-
-    # 5. Save results
-    results_df = pd.DataFrame(grid_search.cv_results_)
-    results_df.to_csv("results/forecast_results.csv", index=False)
-    print("Optimization results saved to results/forecast_results.csv")
 
 def get_visualization_data():
     X, y, preprocessor = prepare_data()
@@ -148,7 +148,7 @@ def get_visualization_data():
 def run_robust_validation():
     X, y, preprocessor = prepare_data()
 
-    # Reserve last 20% for out-of-sample testing (Chronological)
+    # Reserve last 20% for testing (Train=80%, Test=20%)
     split_index = int(len(X) * 0.8)
 
     X_train, X_test = X.iloc[:split_index], X.iloc[split_index:]
@@ -157,10 +157,15 @@ def run_robust_validation():
     print(f"Training on first 80% ({len(X_train)} hours).")
     print(f"Testing on last 20% ({len(X_test)} hours).")
 
-    # Re-train model on Train set only for true out-of-sample validation
+    # Re-train model on Train set only
+    ensemble = VotingRegressor([
+        ('xgb', xgb.XGBRegressor(n_jobs=-1, random_state=42)),
+        ('rf', RandomForestRegressor(n_jobs=-1, random_state=42))
+    ], weights=[0.5, 0.5])
+
     model = Pipeline([
         ('preprocessor', preprocessor),
-        ('regressor', xgb.XGBRegressor(n_jobs=-1, random_state=42))
+        ('regressor', ensemble)
     ])
     model.fit(X_train, y_train)
 
@@ -171,20 +176,13 @@ def run_robust_validation():
     # Calculate metrics
     train_mae = mean_absolute_error(y_train, train_preds)
     test_mae = mean_absolute_error(y_test, test_preds)
-
-    print("\nRobust Validation Metrics (80/20 Chronological Split):")
     print(f"Training MAE: {train_mae:.2f}")
     print(f"Testing MAE: {test_mae:.2f}")
 
-    # Save validation report
+    # Save results
     val_results = pd.DataFrame({'Actual': y_test, 'Predicted': test_preds}, index=X_test.index)
     val_results.to_csv("results/robust_validation_results.csv")
-
-    # Save train results
-    train_results = pd.DataFrame({'Actual': y_train, 'Predicted': train_preds}, index=X_train.index)
-    train_results.to_csv("results/robust_training_results.csv")
-
-    print("Results saved to results/robust_validation_results.csv and results/robust_training_results.csv")
+    print("Results saved to results/robust_validation_results.csv")
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == '--train':
